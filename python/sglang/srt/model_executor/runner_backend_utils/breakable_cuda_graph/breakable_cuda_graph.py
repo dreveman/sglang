@@ -384,6 +384,8 @@ class BreakableCUDAGraph:
     ) -> None:
         self._segments: list[Any] = []
         self._break_fns: list[Callable[[], Any]] = []
+        # The profiler scope that each break function was captured in.
+        self._break_scopes: list[Any] = []
         self._last_pool = None
         self._deduped_cuda_graph = deduped_cuda_graph
         self._hicache_graph_events = hicache_graph_events
@@ -397,10 +399,25 @@ class BreakableCUDAGraph:
                 self._hicache_graph_events.bind(
                     self._segments, self._hicache_wait_nodes
                 )
+            from sglang.srt.observability.stage_op_profiler import (
+                prof_graph_break,
+                prof_graph_replay_segment,
+                profile_recording_enabled,
+            )
+
+            prof_active = profile_recording_enabled()
             for i, seg in enumerate(self._segments):
-                seg.replay()
+                if prof_active:
+                    with prof_graph_replay_segment(i):
+                        seg.replay()
+                else:
+                    seg.replay()
                 if i < len(self._break_fns):
-                    self._break_fns[i]()
+                    if prof_active and i < len(self._break_scopes):
+                        with prof_graph_break(self._break_scopes[i]):
+                            self._break_fns[i]()
+                    else:
+                        self._break_fns[i]()
         finally:
             _current_stream_var.reset(token)
 
@@ -425,6 +442,7 @@ class BreakableCUDAGraph:
                 graph.reset()
         self._segments.clear()
         self._break_fns.clear()
+        self._break_scopes.clear()
         self._hicache_wait_nodes.clear()
 
 
@@ -519,7 +537,10 @@ class BreakableCUDAGraphCapture:
         self._begin_new_segment()
 
     def register_eager_call(self, callback: Callable[[], Any]) -> None:
+        from sglang.srt.observability.stage_op_profiler import current_capture_scope
+
         self.cuda_graph._break_fns.append(callback)
+        self.cuda_graph._break_scopes.append(current_capture_scope())
 
     def retain_for_replay(self, value: Any) -> Any:
         return _weak_ref_if_tensor(value)
@@ -588,6 +609,9 @@ class BreakableCUDAGraphCapture:
                 ctx.__exit__(None, None, None)
         graph = self._current_graph
         assert graph is not None
+        from sglang.srt.observability.stage_op_profiler import end_graph_segment
+
+        end_graph_segment()
         # A segment that enqueued no kernels (back-to-back breaks, or a segment
         # whose ops all ran eagerly) captures an empty graph, which replays as a
         # no-op. Torch warns about it on every such capture_end; expected here.

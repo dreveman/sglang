@@ -253,6 +253,12 @@ from sglang.srt.model_executor.runner import (
 from sglang.srt.model_executor.runner_utils.pp_proxy import unpack_mm_input_embeds
 from sglang.srt.model_executor.weight_checker import WeightChecker
 from sglang.srt.observability.profile_utils import build_step_span_name
+from sglang.srt.observability.stage_op_profiler import (
+    STAGE_SAMPLING,
+    prof_forward_step,
+    prof_stage,
+    profile_recording_enabled,
+)
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
     assert_published,
@@ -2293,9 +2299,19 @@ class ModelRunner:
             else contextlib.nullcontext()
         )
 
+        step_prof_ctx = (
+            prof_forward_step(
+                forward_id=self.forward_pass_id,
+                forward_batch=forward_batch,
+                is_draft_worker=self.is_draft_worker,
+            )
+            if profile_recording_enabled()
+            else contextlib.nullcontext()
+        )
         with (
             canary_ctx,
             step_span_ctx,
+            step_prof_ctx,
             record_ctx,
             recorder.with_forward_pass(
                 self.forward_pass_id,
@@ -2569,12 +2585,13 @@ class ModelRunner:
         # runners may reuse backing objects. Never leak an auxiliary result from
         # a previous replay into a request with no observer state.
         logits_output.auxiliary_device_output = None
-        next_token_ids = self.sampling_pipeline.sample(
-            logits_output,
-            forward_batch,
-            uncommitted_output_ids=uncommitted_output_ids,
-            observer=self.sampling_observer,
-        )
+        with prof_stage(STAGE_SAMPLING):
+            next_token_ids = self.sampling_pipeline.sample(
+                logits_output,
+                forward_batch,
+                uncommitted_output_ids=uncommitted_output_ids,
+                observer=self.sampling_observer,
+            )
         if (c := self.canary_manager) is not None:
             c.on_sampled(
                 logits_output=logits_output,

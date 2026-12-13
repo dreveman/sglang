@@ -265,7 +265,9 @@ class TestBoundaryIntegrations(unittest.TestCase):
                 layer = SimpleNamespace(
                     attn_boundary=stage.attn,
                     ffn_boundary=stage.ffn,
-                    self_attn=Module(qkv_proj=linear),
+                    self_attn=Module(
+                        qkv_proj=linear, attn=Module(graph_layer_id=len(layers))
+                    ),
                     mlp=Module(gate_up_proj=linear),
                     _decode_quant_formats=None,
                 )

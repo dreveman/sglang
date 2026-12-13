@@ -1,4 +1,7 @@
 import contextlib
+import json
+import os
+import tempfile
 import unittest
 import weakref
 from types import SimpleNamespace
@@ -15,6 +18,12 @@ from sglang.srt.model_executor.runner_utils.forward_batch import (
 )
 from sglang.srt.model_executor.runner_utils.prefill_graph import (
     prefill_graph_scope,
+)
+from sglang.srt.observability.stage_op_profiler import (
+    capture_graph_stage_map,
+    clear_captured_graph_maps,
+    get_captured_graph_maps,
+    prof_op,
 )
 from sglang.srt.utils import kill_process_tree
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
@@ -149,6 +158,71 @@ class TestBreakableCUDAGraphBasic(CustomTestCase):
         graph.replay()
         torch.cuda.synchronize()
         self.assertTrue(torch.allclose(y, torch.full((4,), 16.0, device=self.device)))
+
+    @unittest.skipIf(torch.version.hip, "CUPTI node IDs are NVIDIA only")
+    def test_stage_map_has_the_node_ids_of_the_replayed_kernels(self):
+        """Every kernel in a trace of the replay has the stage it was captured in."""
+        x = torch.zeros(4, device=self.device)
+        y = torch.zeros(4, device=self.device)
+
+        @self.eager_on_graph(enable=True)
+        def eager_op(src, out):
+            out.copy_(src * 2.0)
+
+        def forward():
+            with prof_op("dense_ffn", "first", layer_id=0):
+                hidden = torch.sin(x + 1.0)
+            # Outside any scope, and the last kernel of its segment.
+            hidden = torch.cos(hidden)
+            broken = torch.empty_like(hidden)
+            eager_op(hidden, broken)
+            with prof_op("dense_ffn", "second", layer_id=1):
+                y.copy_(torch.exp(broken))
+
+        forward()
+        graph = self.BreakableCUDAGraph()
+        self.addCleanup(clear_captured_graph_maps)
+        with (
+            self.BreakableCUDAGraphCapture(graph, stream=torch.cuda.Stream()),
+            capture_graph_stage_map("graph"),
+        ):
+            forward()
+
+        activities = [
+            torch.profiler.ProfilerActivity.CPU,
+            torch.profiler.ProfilerActivity.CUDA,
+        ]
+        with torch.profiler.profile(activities=activities) as profiler:
+            graph.replay()
+            torch.cuda.synchronize()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "trace.json")
+            profiler.export_chrome_trace(path)
+            with open(path) as f:
+                events = json.load(f)["traceEvents"]
+        replayed = [
+            event["args"]["graph node id"]
+            for event in events
+            if event.get("cat") in ("kernel", "gpu_memcpy")
+            and event["args"].get("graph node id")
+        ]
+
+        # Each segment is a graph of its own, whose ID is in the high 32 bits.
+        graph_ids = sorted({node_id >> 32 for node_id in replayed})
+        self.assertEqual(len(graph_ids), 2)
+        nodes = [
+            node
+            for node in get_captured_graph_maps()["graph"]
+            if node["type"] in ("kernel", "memcpy")
+        ]
+        self.assertEqual(
+            sorted((graph_ids[n["seg"]] << 32) + n["node"] for n in nodes),
+            sorted(replayed),
+        )
+        self.assertEqual(
+            [(n["seg"], n.get("op")) for n in nodes],
+            [(0, "first"), (0, "first"), (0, None), (1, "second"), (1, "second")],
+        )
 
     def test_segment_capture_wraps_every_segment(self):
         """Memory saver mode captures through segment_capture; a segment that

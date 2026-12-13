@@ -50,7 +50,7 @@ class TestNemotronQueryScaling(CustomTestCase):
             attention.head_dim = 4
             attention.scaling = 0.5
             attention.attn = nn.Identity()
-            attention.attn.layer_id = 0
+            attention.attn.layer_id = attention.attn.graph_layer_id = 0
 
         with patch.object(LlamaAttention, "__init__", initialize):
             attention = NemotronLabsDiffusionAttention(config=config)

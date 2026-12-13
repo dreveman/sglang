@@ -42,6 +42,11 @@ from sglang.srt.observability.roctx_profiler import (
     uses_roctx_profiler,
     validate_native_profiler_activities,
 )
+from sglang.srt.observability.stage_op_profiler import (
+    begin_profile_trace_session,
+    end_profile_trace_session,
+    flush_profile_trace_metadata,
+)
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_device, get_parallel
 from sglang.srt.utils import is_hip, is_mps, is_npu
@@ -391,6 +396,7 @@ class SchedulerProfilerManager:
                 self.profiler_target_forward_ct = None
                 logger.error("Failed to start Torch profiler: %s", torch_error)
                 return ProfileReqOutput(success=False, message=torch_error)
+            begin_profile_trace_session(record_shapes=bool(record_shapes))
             self.profile_in_progress = True
 
         if "MEM" in activities:
@@ -489,9 +495,11 @@ class SchedulerProfilerManager:
         logger.info("Stop profiling" + stage_suffix + "...")
         if self.torch_profiler is not None:
             if _is_npu:
+                end_profile_trace_session()
                 NPUTraceHandler.stop_capture(self.torch_profiler)
             else:
                 emit_staged_seq_lens(wait=True)
+                flush_profile_trace_metadata(self.torch_profiler)
                 self.torch_profiler.stop()
                 # Build filename with only non-zero ranks to maintain backward compatibility
                 filename_parts = [self.profile_id, f"TP-{get_parallel().tp_rank}"]

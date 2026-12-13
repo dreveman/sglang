@@ -208,6 +208,12 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend
             self._shared_output_buffer = self._alloc_full_buffer(
                 warmup_out, self._capacity_rows(warmup_out, size)
             )
+        from sglang.srt.observability.stage_op_profiler import (
+            capture_graph_stage_map,
+            format_graph_key,
+        )
+
+        graph_key = format_graph_key(self._cuda_graph_runner, shape_key)
         with (
             self._hicache_graph_events.capture_scope()
             if self._hicache_graph_events is not None
@@ -221,6 +227,7 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend
                 segment_graph_factory=segment_graph_factory,
                 flush_cache=get_resources().graph_pool_had_bcg_cleanup,
             ),
+            capture_graph_stage_map(graph_key, stream=self._capture_stream),
         ):
             self._precarve.mint()
             if self._debug_eager:
@@ -366,7 +373,22 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend
     ) -> Any:
         if self._enable_hicache_event_capture and self._hicache_graph_events is None:
             wait_for_layer_loads(self._model_runner.token_to_kv_pool)
-        with graph_pool_replay_scope():
+        from sglang.srt.observability.stage_op_profiler import (
+            format_graph_key,
+            prof_graph_replay,
+            profile_recording_enabled,
+        )
+
+        replay_prof_ctx = (
+            prof_graph_replay(
+                format_graph_key(self._cuda_graph_runner, shape_key),
+                runner=self._cuda_graph_runner,
+                shape_key=shape_key,
+            )
+            if profile_recording_enabled()
+            else nullcontext()
+        )
+        with graph_pool_replay_scope(), replay_prof_ctx:
             self._graphs[shape_key].replay()
         return self._outputs[shape_key]
 

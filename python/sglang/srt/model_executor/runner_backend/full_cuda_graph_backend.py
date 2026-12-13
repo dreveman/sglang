@@ -269,10 +269,17 @@ class FullCudaGraphBackend(BaseGraphBackend):
         else:
             graph_ctx = self._device_module.graph
 
+        from sglang.srt.observability.stage_op_profiler import (
+            capture_graph_stage_map,
+            format_graph_key,
+        )
+
+        graph_key = format_graph_key(self._cuda_graph_runner, shape_key)
         with (
             graph_pool_capture_scope(),
             graph_ctx(cuda_graph=graph, pool=self._pool, stream=self._capture_stream),
             SKIPPABLE.capturing() if keep_graph else nullcontext(),
+            capture_graph_stage_map(graph_key, stream=self._capture_stream),
         ):
             self._precarve.mint()
             out = forward_fn()
@@ -309,9 +316,24 @@ class FullCudaGraphBackend(BaseGraphBackend):
         static_forward_batch: ForwardBatch,
         **kwargs,
     ) -> Any:
+        from sglang.srt.observability.stage_op_profiler import (
+            format_graph_key,
+            prof_graph_replay,
+            profile_recording_enabled,
+        )
+
+        replay_prof_ctx = (
+            prof_graph_replay(
+                format_graph_key(self._cuda_graph_runner, shape_key),
+                runner=self._cuda_graph_runner,
+                shape_key=shape_key,
+            )
+            if profile_recording_enabled()
+            else nullcontext()
+        )
         graph = self._graphs[shape_key]
         SKIPPABLE.apply(graph)
-        with graph_pool_replay_scope():
+        with graph_pool_replay_scope(), replay_prof_ctx:
             if not has_replay_hooks():
                 graph.replay()
             else:  # a step may need replaying (paged experts' disk tier)

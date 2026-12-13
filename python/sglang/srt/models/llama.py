@@ -135,26 +135,32 @@ class LlamaMLP(nn.Module):
         x,
         forward_batch=None,
     ):
-        if self.dual_gemm.can_run(x, self.gate_up_proj):
-            x = self.dual_gemm(x, self.gate_up_proj)
-        else:
-            gate_up, _ = self.gate_up_proj(x)
-            if can_run_silu_fp4_quant_fusion(self, gate_up):
-                x = silu_and_mul_fp4_quant(self, gate_up)
-            elif forward_batch is not None and (
-                forward_batch.forward_mode.is_decode()
-                or forward_batch.forward_mode.is_extend()
-            ):
-                x = self.activation_quant.forward(
-                    gate_up,
-                    self.act_fn,
-                    self.down_proj,
-                    is_decode=forward_batch.forward_mode.is_decode(),
-                )
-            else:
-                x = self.act_fn(gate_up)
+        from sglang.srt.observability.stage_op_profiler import STAGE_DENSE_FFN, prof_op
 
-        x, _ = self.down_proj(x)
+        if self.dual_gemm.can_run(x, self.gate_up_proj):
+            with prof_op(STAGE_DENSE_FFN, "gate_up_proj"):
+                x = self.dual_gemm(x, self.gate_up_proj)
+        else:
+            with prof_op(STAGE_DENSE_FFN, "gate_up_proj"):
+                gate_up, _ = self.gate_up_proj(x)
+            with prof_op(STAGE_DENSE_FFN, "act_fn"):
+                if can_run_silu_fp4_quant_fusion(self, gate_up):
+                    x = silu_and_mul_fp4_quant(self, gate_up)
+                elif forward_batch is not None and (
+                    forward_batch.forward_mode.is_decode()
+                    or forward_batch.forward_mode.is_extend()
+                ):
+                    x = self.activation_quant.forward(
+                        gate_up,
+                        self.act_fn,
+                        self.down_proj,
+                        is_decode=forward_batch.forward_mode.is_decode(),
+                    )
+                else:
+                    x = self.act_fn(gate_up)
+
+        with prof_op(STAGE_DENSE_FFN, "down_proj"):
+            x, _ = self.down_proj(x)
         return x
 
 
@@ -242,9 +248,14 @@ class LlamaAttention(nn.Module):
         )
 
     def forward_prepare_native(self, positions, hidden_states):
-        qkv, _ = self.qkv_proj(hidden_states)
-        q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
-        q, k = self.rotary_emb(positions, q, k)
+        from sglang.srt.observability.stage_op_profiler import STAGE_ATTENTION, prof_op
+
+        layer_id = self.attn.graph_layer_id
+        with prof_op(STAGE_ATTENTION, "qkv_projection", layer_id=layer_id):
+            qkv, _ = self.qkv_proj(hidden_states)
+            q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
+        with prof_op(STAGE_ATTENTION, "rope", layer_id=layer_id):
+            q, k = self.rotary_emb(positions, q, k)
         return q, k, v
 
     def forward_prepare_npu(self, positions, hidden_states, forward_batch):
@@ -284,8 +295,13 @@ class LlamaAttention(nn.Module):
                 forward_batch=forward_batch,
             )
 
+        from sglang.srt.observability.stage_op_profiler import STAGE_ATTENTION, prof_op
+
         attn_output = self.attn(q, k, v, forward_batch)
-        output, _ = self.o_proj(attn_output)
+        with prof_op(
+            STAGE_ATTENTION, "o_projection", layer_id=self.attn.graph_layer_id
+        ):
+            output, _ = self.o_proj(attn_output)
         return output
 
 
@@ -389,31 +405,40 @@ class LlamaDecoderLayer(nn.Module):
         forward_batch: ForwardBatch,
         capture_output=None,
     ) -> torch.Tensor:
+        from sglang.srt.observability.stage_op_profiler import (
+            STAGE_ATTENTION,
+            STAGE_DENSE_FFN,
+            prof_stage,
+        )
+
         attn_quant, ffn_quant = resolve_deepgemm_norm_quant_formats(
             self, forward_batch, positions
         )
+        layer_id = self.self_attn.attn.graph_layer_id
         # Self Attention
-        hidden_states = self.attn_boundary.prepare(
-            hidden_states,
-            forward_batch,
-            capture=capture_output,
-            **({"quant_format": attn_quant} if attn_quant else {}),
-        )
-        hidden_states = self.self_attn(
-            positions=positions,
-            hidden_states=hidden_states,
-            forward_batch=forward_batch,
-        )
+        with prof_stage(STAGE_ATTENTION, layer_id=layer_id):
+            hidden_states = self.attn_boundary.prepare(
+                hidden_states,
+                forward_batch,
+                capture=capture_output,
+                **({"quant_format": attn_quant} if attn_quant else {}),
+            )
+            hidden_states = self.self_attn(
+                positions=positions,
+                hidden_states=hidden_states,
+                forward_batch=forward_batch,
+            )
+            hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
 
         # Fully Connected
-        hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
-        hidden_states = self.ffn_boundary.prepare(
-            hidden_states,
-            forward_batch,
-            **({"quant_format": ffn_quant} if ffn_quant else {}),
-        )
-        hidden_states = self.mlp(hidden_states, forward_batch=forward_batch)
-        return self.ffn_boundary.finish(hidden_states, forward_batch)
+        with prof_stage(STAGE_DENSE_FFN, layer_id=layer_id):
+            hidden_states = self.ffn_boundary.prepare(
+                hidden_states,
+                forward_batch,
+                **({"quant_format": ffn_quant} if ffn_quant else {}),
+            )
+            hidden_states = self.mlp(hidden_states, forward_batch=forward_batch)
+            return self.ffn_boundary.finish(hidden_states, forward_batch)
 
 
 class LlamaModel(nn.Module):
