@@ -41,7 +41,7 @@ from sglang.srt.model_executor.cuda_graph_config import (
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
 from sglang.srt.model_executor.graph_memory_usage import measure_graph_capture
-from sglang.srt.observability.profile_utils import build_step_span_name
+from sglang.srt.observability.profile_utils import forward_step_span
 from sglang.srt.runtime_context import (
     get_device,
     get_schedule,
@@ -104,7 +104,6 @@ from sglang.srt.utils.async_probe import (
     maybe_detect_oob,
 )
 from sglang.srt.utils.common import fast_topk
-from sglang.srt.utils.nvtx_utils import forward_nvtx_range
 
 _is_npu = is_npu()
 _is_cpu = is_cpu()
@@ -1025,7 +1024,7 @@ class MultiLayerEagleWorkerV2(BaseSpecWorker):
         if can_run_decode_cuda_graph:
             # Graph replay bypasses ModelRunner.forward, which emits the
             # step[...] trace span for every other phase; emit it here.
-            with forward_nvtx_range(build_step_span_name(forward_batch)):
+            with forward_step_span(forward_batch):
                 cgr = self.cuda_graph_runner_for_draft_extend
                 # Populate the single shared buffer set once; each step replays
                 # against it and the chain is advanced in place between steps.

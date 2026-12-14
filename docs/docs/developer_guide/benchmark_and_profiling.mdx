@@ -209,7 +209,9 @@ curl -X POST http://127.0.0.1:30000/start_profile \
 - `start_step` (optional): Step number at which to start profiling (inclusive). Useful for skipping warmup iterations
 - `activities` (optional): List of activities to profile, e.g., `["CPU", "GPU"]`. Default is `["CPU", "GPU"]`
 - `merge_profiles` (optional): Whether to merge distributed traces. Default is `false`
-- `detailed_annotations` (optional): Whether to fold per-iteration request and KV-length aggregates into the trace's `step[...]` markers, for detailed analysis. Default is `false`. See [Detailed annotations](#detailed-annotations) below.
+- `detailed_annotations` (optional): Include per-iteration request and KV-length aggregates on the forward step spans. Default is `false`. See [Detailed annotations](#detailed-annotations) below.
+- `record_shapes` (optional): Collect operator input shapes and typed arguments on SGLang profiler spans. Independent of `with_stack`.
+- `annotation_format` (optional): `"legacy"` (default) preserves `step[...]` names and adds typed arguments when `record_shapes` is enabled. `"structured"` uses the fixed name `sglang.step` with the same arguments; it requires `record_shapes: true`, `CPU` activity, and a PyTorch build with typed annotation support. This setting does not change NVTX names. New graph replay, stage, and operator spans use fixed names in both modes, and omit their arguments when shapes are off.
 
 **Note on step ranges:** Profiling starts at `start_step` (inclusive) and continues for `num_steps` iterations. For example, with `start_step=3` and `num_steps=10`, profiling captures steps 3, 4, 5, 6, 7, 8, 9, 10, 11, and 12 (10 steps total, starting from step 3).
 

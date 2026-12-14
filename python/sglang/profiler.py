@@ -31,6 +31,8 @@ def run_profile(
     start_step: Optional[int] = None,
     admin_api_key: Optional[str] = None,
     trace_format: Optional[str] = None,
+    record_shapes: Optional[bool] = None,
+    annotation_format: Optional[str] = None,
 ) -> str:
     if output_dir is None:
         output_dir = PROFILER_DIR
@@ -67,6 +69,10 @@ def run_profile(
         json_data["start_step"] = str(start_step)
     if trace_format is not None:
         json_data["trace_format"] = trace_format
+    if record_shapes is not None:
+        json_data["record_shapes"] = record_shapes
+    if annotation_format is not None:
+        json_data["annotation_format"] = annotation_format
 
     response = requests.post(
         url=url + "/start_profile",
@@ -156,6 +162,18 @@ if __name__ == "__main__":
         help="Trace output format: 'chrome' (.trace.json.gz) or 'perfetto' (.pftrace).",
     )
     parser.add_argument(
+        "--record-shapes",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Record tensor shapes and typed arguments on profiler spans.",
+    )
+    parser.add_argument(
+        "--annotation-format",
+        choices=["legacy", "structured"],
+        default=None,
+        help="Use stable step names with typed arguments (structured requires --record-shapes).",
+    )
+    parser.add_argument(
         "--admin-api-key",
         type=str,
         default=None,
@@ -185,4 +203,6 @@ if __name__ == "__main__":
         merge_profiles=args.merge_profiles,
         admin_api_key=args.admin_api_key,
         trace_format=args.trace_format,
+        record_shapes=args.record_shapes,
+        annotation_format=args.annotation_format,
     )

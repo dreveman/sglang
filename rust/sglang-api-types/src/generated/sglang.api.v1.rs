@@ -743,6 +743,9 @@ pub struct StartProfileRequest {
     /// "perfetto" (`.pftrace` via `torch.profiler.profile.export_perfetto_trace`).
     #[prost(string, optional, tag = "13")]
     pub trace_format: ::core::option::Option<::prost::alloc::string::String>,
+    /// Forward step labels: "legacy" (default) or "structured".
+    #[prost(string, optional, tag = "14")]
+    pub annotation_format: ::core::option::Option<::prost::alloc::string::String>,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct StopProfileRequest {}

@@ -79,7 +79,9 @@ def _decode_query_width(forward_batch: ForwardBatch) -> int:
     return width if isinstance(width, int) and width > 0 else 1
 
 
-def build_detailed_annotation_suffix(forward_batch: ForwardBatch) -> str:
+def build_detailed_annotation_fields(
+    forward_batch: ForwardBatch,
+) -> dict[str, int | str]:
     """Compute the detailed-annotation aggregates from the batch's CPU-side length mirrors.
 
     All aggregates are emitted, prefixed by the roofline compute-shape bucket:
@@ -98,7 +100,7 @@ def build_detailed_annotation_suffix(forward_batch: ForwardBatch) -> str:
     #                      the request is past its prompt (generation phase)
     if mode == ForwardMode.DECODE or mode == ForwardMode.TARGET_VERIFY:
         if seq_lens_cpu is None:
-            return ""
+            return {}
         nq = _decode_query_width(forward_batch)
         nkvs = [int(x) for x in seq_lens_cpu.tolist()]
         nqs = [nq] * len(nkvs)
@@ -106,12 +108,12 @@ def build_detailed_annotation_suffix(forward_batch: ForwardBatch) -> str:
         # ``sq`` is always emitted (self-contained suffix): it equals ``bs``
         # (vanilla decode) or ``bs * num_tokens_per_req`` (spec draft-decode /
         # target-verify).
-        return f"g_sq={sq} g_sqsq={sqsq} g_sqsk={sqsk} g_sk={sk}"
+        return dict(g_sq=sq, g_sqsq=sqsq, g_sqsk=sqsk, g_sk=sk)
 
     ext_seq = forward_batch.extend_seq_lens_cpu
     ext_prefix = forward_batch.extend_prefix_lens_cpu
     if ext_seq is None or ext_prefix is None:
-        return ""
+        return {}
 
     if mode == ForwardMode.EXTEND or mode == ForwardMode.DRAFT_EXTEND_V2:
         # Both are extend-shaped, multi-query context
@@ -121,9 +123,13 @@ def build_detailed_annotation_suffix(forward_batch: ForwardBatch) -> str:
         sq, sk, sqsq, sqsk = _agg(nqs, nkvs)
         # Per-request lengths: the sums alone cannot place a sliding window
         # when requests in one forward have different cached prefixes.
-        return (
-            f"c_sq={sq} c_sqsq={sqsq} c_sqsk={sqsk} c_sk={sk} "
-            f"ext=[{','.join(map(str, nqs))}] prefix=[{','.join(map(str, prefixes))}]"
+        return dict(
+            c_sq=sq,
+            c_sqsq=sqsq,
+            c_sqsk=sqsk,
+            c_sk=sk,
+            ext=f"[{','.join(map(str, nqs))}]",
+            prefix=f"[{','.join(map(str, prefixes))}]",
         )
 
     if mode == ForwardMode.MIXED:
@@ -143,13 +149,20 @@ def build_detailed_annotation_suffix(forward_batch: ForwardBatch) -> str:
                 c_nkvs.append(nkv)
         c_sq, c_sk, c_sqsq, c_sqsk = _agg(c_nqs, c_nkvs)
         g_sq, g_sk, g_sqsq, g_sqsk = _agg(g_nqs, g_nkvs)
-        return (
-            f"c={len(c_nqs)} g={len(g_nqs)} "
-            f"c_sq={c_sq} c_sk={c_sk} c_sqsq={c_sqsq} c_sqsk={c_sqsk} "
-            f"g_sq={g_sq} g_sk={g_sk} g_sqsq={g_sqsq} g_sqsk={g_sqsk}"
+        return dict(
+            c=len(c_nqs),
+            g=len(g_nqs),
+            c_sq=c_sq,
+            c_sk=c_sk,
+            c_sqsq=c_sqsq,
+            c_sqsk=c_sqsk,
+            g_sq=g_sq,
+            g_sk=g_sk,
+            g_sqsq=g_sqsq,
+            g_sqsk=g_sqsk,
         )
 
-    return ""
+    return {}
 
 
 class _StagedSeqLens(NamedTuple):

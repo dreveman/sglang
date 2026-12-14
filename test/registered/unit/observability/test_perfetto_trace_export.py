@@ -160,6 +160,10 @@ class TestPerfettoTraceExport(CustomTestCase):
                 "sglang.srt.managers.scheduler_components.profiler_manager.get_parallel",
                 return_value=fake_parallel,
             ),
+            mock.patch(
+                "sglang.srt.managers.scheduler_components.profiler_manager.get_device",
+                return_value=SimpleNamespace(gpu_id=0, base_gpu_id=0),
+            ),
             mock.patch("torch.profiler.profile", _FakeTorchProfiler),
             mock.patch("torch.distributed.barrier"),
         ):

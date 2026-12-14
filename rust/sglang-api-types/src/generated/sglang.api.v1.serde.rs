@@ -4139,6 +4139,9 @@ impl ::serde::Serialize for StartProfileRequest {
         if let Some(v) = &self.trace_format {
             ::serde::ser::SerializeMap::serialize_entry(&mut map, "trace_format", v)?;
         }
+        if let Some(v) = &self.annotation_format {
+            ::serde::ser::SerializeMap::serialize_entry(&mut map, "annotation_format", v)?;
+        }
         ::serde::ser::SerializeMap::end(map)
     }
 }
@@ -4168,6 +4171,7 @@ impl<'de> ::serde::Deserialize<'de> for StartProfileRequest {
                 let mut f_profile_stages = None;
                 let mut f_detailed_annotations = None;
                 let mut f_trace_format = None;
+                let mut f_annotation_format = None;
                 while let Some(key) = map.next_key::<::std::borrow::Cow<'_, str>>()? {
                     match key.as_ref() {
                         "output_dir" => {
@@ -4256,6 +4260,15 @@ impl<'de> ::serde::Deserialize<'de> for StartProfileRequest {
                             f_trace_format =
                                 Some(map.next_value::<Option<::prost::alloc::string::String>>()?);
                         }
+                        "annotation_format" => {
+                            if f_annotation_format.is_some() {
+                                return Err(::serde::de::Error::duplicate_field(
+                                    "annotation_format",
+                                ));
+                            }
+                            f_annotation_format =
+                                Some(map.next_value::<Option<::prost::alloc::string::String>>()?);
+                        }
                         _ => {
                             map.next_value::<::serde::de::IgnoredAny>()?;
                         }
@@ -4275,6 +4288,7 @@ impl<'de> ::serde::Deserialize<'de> for StartProfileRequest {
                     profile_stages: f_profile_stages.flatten(),
                     detailed_annotations: f_detailed_annotations.unwrap_or_default(),
                     trace_format: f_trace_format.flatten(),
+                    annotation_format: f_annotation_format.flatten(),
                 })
             }
         }

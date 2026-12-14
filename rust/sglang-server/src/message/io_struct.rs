@@ -155,6 +155,7 @@ control_messages! {
         profile_stages: Option<Vec<String>>,
         detailed_annotations: bool,
         trace_format: Option<String>,
+        annotation_format: String,
     }
 
     /// The expert-distribution recorder; `action` is `ExpertDistributionReqType`'s
@@ -402,6 +403,7 @@ pub(crate) struct ProfileOptions {
     pub(crate) profile_stages: Option<Vec<String>>,
     pub(crate) detailed_annotations: bool,
     pub(crate) trace_format: Option<String>,
+    pub(crate) annotation_format: Option<String>,
 }
 
 /// Borrow a request as its wire struct, resolving `Option` scalars to the wire
@@ -1043,6 +1045,7 @@ impl ProfileReq {
             profile_stages,
             detailed_annotations,
             trace_format,
+            annotation_format,
         } = options;
         Self {
             rid,
@@ -1060,6 +1063,7 @@ impl ProfileReq {
             profile_stages,
             detailed_annotations,
             trace_format,
+            annotation_format: annotation_format.unwrap_or_else(|| "legacy".into()),
         }
     }
 
@@ -1229,6 +1233,7 @@ mod tests {
                 profile_stages: Some(vec!["decode".into()]),
                 detailed_annotations: true,
                 trace_format: Some("perfetto".into()),
+                annotation_format: Some("structured".into()),
             },
         );
         let val = rmpv::decode::read_value(&mut &start.encode().unwrap()[..]).unwrap();
@@ -1250,13 +1255,15 @@ mod tests {
             rmpv::Value::Array(vec!["decode".into()]),
             true.into(),
             "perfetto".into(),
+            "structured".into(),
         ]);
         assert_eq!(val, expected);
 
         let stop = ProfileReq::stop("8".into());
         let val = rmpv::decode::read_value(&mut &stop.encode().unwrap()[..]).unwrap();
         let arr = val.as_array().expect("array");
-        assert_eq!(arr.len(), 17);
+        assert_eq!(arr.len(), 18);
+        assert_eq!(arr[17].as_str(), Some("legacy"));
         assert_eq!(arr[3].as_u64(), Some(2), "req_type STOP_PROFILE");
         for i in [4, 5, 6, 7, 9, 10, 11, 13, 14, 16] {
             assert!(arr[i].is_nil(), "idx {i} must be a nil default");

@@ -599,6 +599,7 @@ class _TrackedRequestRecord:
 @dataclass
 class _ProfileTraceSession:
     record_shapes: bool = False
+    annotation_format: str = "legacy"
     requests: Dict[str, _TrackedRequestRecord] = field(default_factory=dict)
     steps: List[Dict[str, Any]] = field(default_factory=list)
     active_step: Optional[Dict[str, Any]] = None
@@ -610,10 +611,14 @@ _ACTIVE_REPLAY_GRAPH_ARGS: Optional[AnnotationArgs] = None
 _REPLAY_ACTIVE = False
 
 
-def begin_profile_trace_session(*, record_shapes: bool = False) -> None:
+def begin_profile_trace_session(
+    *, record_shapes: bool = False, annotation_format: str = "legacy"
+) -> None:
     """Activate stage/op `record_function` scopes and per-step request recording."""
     global _ACTIVE_FLAGS, _ACTIVE_SESSION
-    _ACTIVE_SESSION = _ProfileTraceSession(record_shapes=record_shapes)
+    _ACTIVE_SESSION = _ProfileTraceSession(
+        record_shapes=record_shapes, annotation_format=annotation_format
+    )
     _ACTIVE_FLAGS |= _FLAG_TORCH_PROFILER
 
 
@@ -627,6 +632,13 @@ def end_profile_trace_session() -> None:
         for rec in _ACTIVE_SESSION.requests.values():
             rec.live_req = None
     _ACTIVE_SESSION = None
+
+
+def structured_step_names_enabled() -> bool:
+    return (
+        _ACTIVE_SESSION is not None
+        and _ACTIVE_SESSION.annotation_format == "structured"
+    )
 
 
 def annotation_args_enabled() -> bool:

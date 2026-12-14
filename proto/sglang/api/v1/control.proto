@@ -45,6 +45,8 @@ message StartProfileRequest {
   // Trace serialization format: "chrome" (default `.trace.json.gz`) or
   // "perfetto" (`.pftrace` via `torch.profiler.profile.export_perfetto_trace`).
   optional string trace_format = 13;
+  // Forward step labels: "legacy" (default) or "structured".
+  optional string annotation_format = 14;
 }
 
 message StopProfileRequest {}

@@ -331,6 +331,7 @@ impl SglangService for GrpcService {
             profile_stages: request.profile_stages.map(|list| list.items),
             detailed_annotations: request.detailed_annotations,
             trace_format: request.trace_format,
+            annotation_format: request.annotation_format,
         };
         let outcome = self
             .core

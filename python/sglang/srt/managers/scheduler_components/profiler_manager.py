@@ -24,6 +24,7 @@ from sglang.srt.model_executor.step_span_utils import (
     emit_staged_seq_lens,
     set_detailed_annotations_enabled,
 )
+from sglang.srt.observability.annotation_args import validate_annotation_format
 from sglang.srt.observability.profile_analysis_npu import NPUTraceHandler
 from sglang.srt.observability.profile_utils import (
     TRACE_FORMAT_CHROME,
@@ -107,6 +108,7 @@ class SchedulerProfilerManager:
         self.profile_in_progress: bool = False
         self.merge_profiles = False
         self.detailed_annotations: bool = False
+        self.annotation_format = "legacy"
         self.trace_format: str = TRACE_FORMAT_CHROME
 
         # For ROCM
@@ -128,6 +130,7 @@ class SchedulerProfilerManager:
         detailed_annotations: bool = False,
         profile_stages: Optional[List[str]] = None,
         trace_format: Optional[str] = None,
+        annotation_format: str = "legacy",
     ) -> ProfileReqOutput:
         if uses_roctx_profiler(activities) and get_parallel().pp_size > 1:
             return ProfileReqOutput(
@@ -150,6 +153,7 @@ class SchedulerProfilerManager:
                 profile_stages=profile_stages,
                 detailed_annotations=detailed_annotations,
                 trace_format=trace_format,
+                annotation_format=annotation_format,
             )
             if res.success:
                 self.detailed_annotations = detailed_annotations
@@ -170,6 +174,7 @@ class SchedulerProfilerManager:
             return ProfileReqOutput(success=False, message=err)
 
         try:
+            validate_annotation_format(annotation_format, record_shapes, activities)
             resolved_format = resolve_trace_format(trace_format)
             ensure_trace_format_supported(
                 resolved_format,
@@ -191,6 +196,7 @@ class SchedulerProfilerManager:
         self.profile_prefix = profile_prefix
         self.detailed_annotations = detailed_annotations
         self.trace_format = resolved_format
+        self.annotation_format = annotation_format
 
         if start_step:
             self.profiler_start_forward_ct = max(start_step, self.get_forward_ct() + 1)
@@ -396,7 +402,10 @@ class SchedulerProfilerManager:
                 self.profiler_target_forward_ct = None
                 logger.error("Failed to start Torch profiler: %s", torch_error)
                 return ProfileReqOutput(success=False, message=torch_error)
-            begin_profile_trace_session(record_shapes=bool(record_shapes))
+            begin_profile_trace_session(
+                record_shapes=bool(record_shapes),
+                annotation_format=self.annotation_format,
+            )
             self.profile_in_progress = True
 
         if "MEM" in activities:
@@ -690,6 +699,7 @@ class SchedulerProfilerManager:
                 recv_req.detailed_annotations,
                 recv_req.profile_stages,
                 recv_req.trace_format,
+                recv_req.annotation_format,
             )
             if (
                 not init_output.success

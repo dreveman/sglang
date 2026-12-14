@@ -13,11 +13,15 @@ from sglang.srt.managers.io_struct import ProfileReqOutput
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.step_span_utils import (
-    build_detailed_annotation_suffix,
+    build_detailed_annotation_fields,
     detailed_annotations_enabled,
     emit_staged_seq_lens,
     set_detailed_annotations_enabled,
     stage_generation_seq_lens,
+)
+from sglang.srt.observability.annotation_args import (
+    AnnotationArgs,
+    validate_annotation_format,
 )
 from sglang.srt.observability.profile_analysis_npu import NPUTraceHandler
 from sglang.srt.observability.roctx_profiler import (
@@ -28,15 +32,18 @@ from sglang.srt.observability.roctx_profiler import (
     validate_native_profiler_activities,
 )
 from sglang.srt.observability.stage_op_profiler import (
+    annotation_args_enabled,
     begin_profile_trace_session,
     end_profile_trace_session,
     flush_profile_trace_metadata,
     profile_recording_enabled,
+    structured_step_names_enabled,
 )
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_device, get_parallel
 from sglang.srt.utils import is_hip, is_npu
 from sglang.srt.utils.common import is_mlu
+from sglang.srt.utils.nvtx_utils import forward_nvtx_range
 
 _is_mlu = is_mlu()
 _is_npu = is_npu()
@@ -200,6 +207,7 @@ class ProfileManager:
         profile_stages: Optional[List[str]] = None,
         detailed_annotations: bool = False,
         trace_format: Optional[str] = None,
+        annotation_format: str = "legacy",
     ):
         if output_dir is None:
             output_dir = envs.SGLANG_TORCH_PROFILER_DIR.get()
@@ -210,6 +218,7 @@ class ProfileManager:
             return ProfileReqOutput(success=False, message=err)
 
         try:
+            validate_annotation_format(annotation_format, record_shapes, activities)
             resolved_format = resolve_trace_format(trace_format)
             ensure_trace_format_supported(
                 resolved_format,
@@ -230,6 +239,7 @@ class ProfileManager:
             activities=activities,
             with_stack=with_stack,
             record_shapes=record_shapes,
+            annotation_format=annotation_format,
             output_dir=output_dir,
             output_prefix=profile_prefix,
             profile_id=profile_id,
@@ -366,6 +376,7 @@ class _ProfilerBase(ABC):
         with_stack,
         record_shapes,
         trace_format: str = TRACE_FORMAT_CHROME,
+        annotation_format: str = "legacy",
         **kwargs,
     ):
         inners = []
@@ -385,6 +396,7 @@ class _ProfilerBase(ABC):
                         with_stack=with_stack,
                         record_shapes=record_shapes,
                         trace_format=trace_format,
+                        annotation_format=annotation_format,
                     )
                 )
         if (
@@ -399,6 +411,7 @@ class _ProfilerBase(ABC):
                     with_stack=with_stack,
                     record_shapes=record_shapes,
                     trace_format=trace_format,
+                    annotation_format=annotation_format,
                 )
             )
         if "MEM" in activities:
@@ -464,6 +477,7 @@ class _ProfilerTorch(_ProfilerConcreteBase):
         record_shapes: bool,
         activities,
         trace_format: str = TRACE_FORMAT_CHROME,
+        annotation_format: str = "legacy",
         **kwargs,
     ):
         super().__init__(**kwargs)
@@ -471,6 +485,7 @@ class _ProfilerTorch(_ProfilerConcreteBase):
         self.record_shapes = record_shapes
         self.activities = activities
         self.trace_format = trace_format
+        self.annotation_format = annotation_format
 
     def start(self):
         activity_map = {
@@ -501,7 +516,10 @@ class _ProfilerTorch(_ProfilerConcreteBase):
             ),
         )
         self.torch_profiler.start()
-        begin_profile_trace_session(record_shapes=bool(self.record_shapes))
+        begin_profile_trace_session(
+            record_shapes=bool(self.record_shapes),
+            annotation_format=self.annotation_format,
+        )
 
     def stop(self):
         Path(self.output_dir).mkdir(parents=True, exist_ok=True)
@@ -634,6 +652,42 @@ class _ProfilerRPD(_ProfilerConcreteBase):
             rpd_to_chrome_trace("trace.rpd", self.rpd_profile_path)
 
 
+def _step_label_mode(mode: ForwardMode, is_draft_worker: bool) -> str:
+    if is_draft_worker:
+        return "DRAFT"
+    if mode == ForwardMode.TARGET_VERIFY:
+        return "VERIFY"
+    return mode.name
+
+
+def _format_step_span_name(
+    stage: str,
+    batch_size: int,
+    extend_tokens: int | None,
+    detailed_fields: dict[str, int | str] | None,
+    forward_id: int | None,
+) -> str:
+    base = f"step[{stage} bs={batch_size}"
+    if extend_tokens is not None:
+        base += f" toks={extend_tokens}"
+    if detailed_fields:
+        base += " " + " ".join(f"{k}={v}" for k, v in detailed_fields.items())
+    if forward_id is not None:
+        base += f" forward_id={forward_id}"
+    return f"{base}]"
+
+
+def _detailed_step_fields(
+    forward_batch: ForwardBatch, stage: str, forward_id: int | None
+) -> dict[str, int | str]:
+    emit_staged_seq_lens()
+    fields = build_detailed_annotation_fields(forward_batch)
+    if not fields and forward_id is not None:
+        # No host length mirror: a later step_lens span carries the sums.
+        stage_generation_seq_lens(forward_batch, stage, forward_id)
+    return fields
+
+
 def build_step_span_name(
     forward_batch: ForwardBatch,
     detailed_annotations: bool | None = None,
@@ -641,46 +695,58 @@ def build_step_span_name(
     is_draft_worker: bool = False,
     forward_id: int | None = None,
 ) -> str:
-    """Build the profile-trace span name for one forward step.
-
-    Detailed annotations are folded into the label (via
-    build_detailed_annotation_suffix) when enabled. detailed_annotations
-    defaults to the process-wide toggle (detailed_annotations_enabled, set
-    by the profiler manager); pass an explicit bool to override (e.g. in tests).
-
-    The target-verify step is labeled ``VERIFY``; every step a draft model
-    runner emits is labeled ``DRAFT`` (some draft paths borrow the TARGET_VERIFY
-    mode, so the mode name alone cannot tell the two models apart).
-    When detailed annotations are enabled, ``forward_id`` binds the span to
-    the expert-distribution recorder's forward ID for this model runner.
-    """
+    """Return the legacy name used by existing trace readers and NVTX."""
     if detailed_annotations is None:
         detailed_annotations = detailed_annotations_enabled()
-
     mode = forward_batch.forward_mode
-    bs = forward_batch.batch_size
-    if is_draft_worker:
-        stage = "DRAFT"
-    elif mode == ForwardMode.TARGET_VERIFY:
-        stage = "VERIFY"
-    else:
-        stage = mode.name
-    if mode == ForwardMode.EXTEND:
-        ext_toks = forward_batch.extend_num_tokens or 0
-        base = f"step[{stage} bs={bs} toks={ext_toks}"
-    else:
-        base = f"step[{stage} bs={bs}"
+    extend_tokens = (
+        (forward_batch.extend_num_tokens or 0) if mode == ForwardMode.EXTEND else None
+    )
+    stage = _step_label_mode(mode, is_draft_worker)
+    return _format_step_span_name(
+        stage,
+        forward_batch.batch_size,
+        extend_tokens,
+        _detailed_step_fields(forward_batch, stage, forward_id)
+        if detailed_annotations
+        else None,
+        forward_id if detailed_annotations or profile_recording_enabled() else None,
+    )
 
-    if detailed_annotations:
-        emit_staged_seq_lens()
-        suffix = build_detailed_annotation_suffix(forward_batch)
-        if suffix:
-            base = f"{base} {suffix}"
-        elif forward_id is not None:
-            # No host length mirror: a later step_lens span carries the sums.
-            stage_generation_seq_lens(forward_batch, stage, forward_id)
-        if forward_id is not None:
-            base = f"{base} forward_id={forward_id}"
-    elif forward_id is not None and profile_recording_enabled():
-        base = f"{base} forward_id={forward_id}"
-    return f"{base}]"
+
+def forward_step_span(
+    forward_batch: ForwardBatch,
+    *,
+    is_draft_worker: bool = False,
+    forward_id: int | None = None,
+):
+    """Attach typed forward fields if shapes are enabled; keep NVTX names."""
+    if not annotation_args_enabled():
+        return forward_nvtx_range(
+            build_step_span_name(
+                forward_batch, is_draft_worker=is_draft_worker, forward_id=forward_id
+            )
+        )
+    mode = forward_batch.forward_mode
+    stage = _step_label_mode(mode, is_draft_worker)
+    batch_size = forward_batch.batch_size
+    extend_tokens = (
+        (forward_batch.extend_num_tokens or 0) if mode == ForwardMode.EXTEND else None
+    )
+    details = (
+        _detailed_step_fields(forward_batch, stage, forward_id)
+        if detailed_annotations_enabled()
+        else None
+    )
+    args: AnnotationArgs = {"mode": stage, "batch_size": batch_size}
+    if extend_tokens is not None:
+        args["extend_tokens"] = extend_tokens
+    if details:
+        args.update(details)
+    if forward_id is not None:
+        args["forward_id"] = forward_id
+    return forward_nvtx_range(
+        _format_step_span_name(stage, batch_size, extend_tokens, details, forward_id),
+        record_name="sglang.step" if structured_step_names_enabled() else None,
+        record_args=args,
+    )

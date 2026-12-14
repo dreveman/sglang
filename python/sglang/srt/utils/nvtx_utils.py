@@ -31,11 +31,14 @@ Gates: ``SGLANG_ENABLE_NVTX_SCHEDULER`` (scheduler stages),
 import logging
 from contextlib import ExitStack, contextmanager, nullcontext
 from functools import partial, wraps
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
 import torch
 
 from sglang.srt.environ import envs
+
+if TYPE_CHECKING:
+    from sglang.srt.observability.annotation_args import AnnotationArgs
 
 logger = logging.getLogger(__name__)
 
@@ -74,11 +77,21 @@ _NULL_CONTEXT = nullcontext()
 
 @contextmanager
 def _profile_range_impl(
-    debug_name: str, color: Optional[str], record: bool, nvtx_enabled: bool
+    debug_name: str,
+    color: Optional[str],
+    record: bool,
+    nvtx_enabled: bool,
+    record_name: Optional[str],
+    record_args: Optional["AnnotationArgs"],
 ):
     with ExitStack() as stack:
         if record:
-            stack.enter_context(torch.profiler.record_function(debug_name))
+            # Imported here: utils modules load no srt domain package at import time.
+            from sglang.srt.observability.annotation_args import record_profile_span
+
+            stack.enter_context(
+                record_profile_span(record_name or debug_name, record_args)
+            )
         if nvtx_enabled:
             if color is None:
                 color = _NVTX_COLOR_MAP.get(debug_name)
@@ -87,7 +100,12 @@ def _profile_range_impl(
 
 
 def profile_range(
-    debug_name: str, *, color: Optional[str] = None, nvtx_enabled: bool = False
+    debug_name: str,
+    *,
+    color: Optional[str] = None,
+    nvtx_enabled: bool = False,
+    record_name: Optional[str] = None,
+    record_args: Optional["AnnotationArgs"] = None,
 ):
     """Context manager emitting a profiler span for ``debug_name``.
 
@@ -99,7 +117,9 @@ def profile_range(
     record = torch.autograd._profiler_enabled()
     if not record and not nvtx_enabled:
         return _NULL_CONTEXT
-    return _profile_range_impl(debug_name, color, record, nvtx_enabled)
+    return _profile_range_impl(
+        debug_name, color, record, nvtx_enabled, record_name, record_args
+    )
 
 
 def profile_method(

@@ -2954,6 +2954,7 @@ class ProfileReq(BaseReq, kw_only=True):
     detailed_annotations: bool = False
     # Trace serialization format: "chrome" (.trace.json.gz) or "perfetto" (.pftrace)
     trace_format: Optional[str] = None
+    annotation_format: Literal["legacy", "structured"] = "legacy"
 
 
 class ProfileReqOutput(BaseReq, kw_only=True):

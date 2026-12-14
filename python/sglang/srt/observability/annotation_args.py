@@ -21,6 +21,22 @@ def supports_annotation_args() -> bool:
     return True
 
 
+def validate_annotation_format(
+    annotation_format: str, record_shapes: Optional[bool], activities: list[str]
+) -> None:
+    if annotation_format not in ("legacy", "structured"):
+        raise ValueError("annotation_format must be 'legacy' or 'structured'")
+    if annotation_format == "structured":
+        if not record_shapes or "CPU" not in activities:
+            raise ValueError(
+                "structured annotations require record_shapes=true and CPU activity"
+            )
+        if not supports_annotation_args():
+            raise ValueError(
+                "this PyTorch build does not support structured annotations"
+            )
+
+
 def record_profile_span(name: str, args: Optional[AnnotationArgs] = None):
     """Pass scalar arguments through Kineto's record_shapes/keyword_values path."""
     import torch
