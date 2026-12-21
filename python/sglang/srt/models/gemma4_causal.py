@@ -14,6 +14,7 @@
 
 import logging
 import re
+from contextlib import nullcontext
 from typing import Iterable, List, Optional, Set, Tuple, Union
 
 import torch
@@ -76,6 +77,13 @@ from sglang.srt.model_loader.weight_utils import (
     maybe_remap_kv_scale_name,
 )
 from sglang.srt.models.gemma3_causal import Gemma3MLP, Gemma3TextScaledWordEmbedding
+from sglang.srt.observability.stage_op_profiler import (
+    STAGE_ATTENTION,
+    STAGE_DENSE_FFN,
+    STAGE_MOE_FINALIZE,
+    prof_op,
+    prof_stage,
+)
 from sglang.srt.runtime_context import (
     get_exec,
     get_forward,
@@ -510,8 +518,9 @@ class Gemma4Attention(nn.Module):
         **kwargs,
     ):
         """``output_tensor``: optional caller-owned storage for o_proj's result."""
-        qkv, _ = self.qkv_proj(hidden_states)
-        q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
+        with prof_op(STAGE_ATTENTION, "qkv_projection", layer_id=self.layer_id):
+            qkv, _ = self.qkv_proj(hidden_states)
+            q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
 
         # Fused Q/K/V RMSNorm: replaces three separate norm kernels with one.
         # Preconditions for the fused path: q_norm/k_norm use the
@@ -526,62 +535,64 @@ class Gemma4Attention(nn.Module):
             and self.k_norm.scale_shift == 0.0
             and not self.v_norm.with_scale
         )
-        if can_fuse_qkv_norm:
-            if is_kv_shared:
-                gemma_qkv_rmsnorm(
-                    q,
-                    None,
-                    None,
-                    self.q_norm.weight.data,
-                    None,
-                    num_q_heads=self.num_heads,
-                    num_kv_heads=self.num_kv_heads,
-                    head_dim=self.head_dim,
-                    eps=self.q_norm.eps,
-                )
-                k = None
-                v = None
+        with prof_op(STAGE_ATTENTION, "qkv_norm", layer_id=self.layer_id):
+            if can_fuse_qkv_norm:
+                if is_kv_shared:
+                    gemma_qkv_rmsnorm(
+                        q,
+                        None,
+                        None,
+                        self.q_norm.weight.data,
+                        None,
+                        num_q_heads=self.num_heads,
+                        num_kv_heads=self.num_kv_heads,
+                        head_dim=self.head_dim,
+                        eps=self.q_norm.eps,
+                    )
+                    k = None
+                    v = None
+                else:
+                    gemma_qkv_rmsnorm(
+                        q,
+                        k,
+                        v,
+                        self.q_norm.weight.data,
+                        self.k_norm.weight.data,
+                        num_q_heads=self.num_heads,
+                        num_kv_heads=self.num_kv_heads,
+                        head_dim=self.head_dim,
+                        eps=self.q_norm.eps,
+                    )
+                    # Match the original norm path's output shapes: q stays 2D,
+                    # k/v become 3D so the subsequent `.flatten(-2, -1)` works.
+                    # Use reshape (not view) since k/v are strided slice views of
+                    # the qkv buffer and may not satisfy view's contiguity rules.
+                    k = k.reshape(-1, self.num_kv_heads, self.head_dim)
+                    v = v.reshape(-1, self.num_kv_heads, self.head_dim)
             else:
-                gemma_qkv_rmsnorm(
-                    q,
-                    k,
-                    v,
-                    self.q_norm.weight.data,
-                    self.k_norm.weight.data,
-                    num_q_heads=self.num_heads,
-                    num_kv_heads=self.num_kv_heads,
-                    head_dim=self.head_dim,
-                    eps=self.q_norm.eps,
-                )
-                # Match the original norm path's output shapes: q stays 2D,
-                # k/v become 3D so the subsequent `.flatten(-2, -1)` works.
-                # Use reshape (not view) since k/v are strided slice views of
-                # the qkv buffer and may not satisfy view's contiguity rules.
-                k = k.reshape(-1, self.num_kv_heads, self.head_dim)
-                v = v.reshape(-1, self.num_kv_heads, self.head_dim)
-        else:
-            q = q.unflatten(-1, (self.num_heads, self.head_dim))
-            q = self.q_norm(q)
-            q = q.flatten(-2, -1)
-            if is_kv_shared:
-                k = None
-                v = None
-            else:
-                k = k.unflatten(-1, (self.num_kv_heads, self.head_dim))
-                k = self.k_norm(k)
-                v = v.unflatten(-1, (self.num_kv_heads, self.head_dim))
-                v = self.v_norm(v)
+                q = q.unflatten(-1, (self.num_heads, self.head_dim))
+                q = self.q_norm(q)
+                q = q.flatten(-2, -1)
+                if is_kv_shared:
+                    k = None
+                    v = None
+                else:
+                    k = k.unflatten(-1, (self.num_kv_heads, self.head_dim))
+                    k = self.k_norm(k)
+                    v = v.unflatten(-1, (self.num_kv_heads, self.head_dim))
+                    v = self.v_norm(v)
 
-        # Apply rotary embedding
-        if k is not None:
-            k = k.flatten(-2, -1)
-            # Unfused with the KV-cache write: fusing it regressed accuracy.
-            q, k = self.rotary_emb(positions, q, k)
-            k = k.unflatten(-1, (self.num_kv_heads, self.head_dim))
-        else:
-            # Rotary embedding requires a key input; use zeros since KV is shared from another layer
-            dummy_k = torch.zeros_like(q[:, : self.kv_size])
-            q, _ = self.rotary_emb(positions, q, dummy_k)
+        with prof_op(STAGE_ATTENTION, "rope", layer_id=self.layer_id):
+            # Apply rotary embedding
+            if k is not None:
+                k = k.flatten(-2, -1)
+                # Unfused with the KV-cache write: fusing it regressed accuracy.
+                q, k = self.rotary_emb(positions, q, k)
+                k = k.unflatten(-1, (self.num_kv_heads, self.head_dim))
+            else:
+                # KV is shared; rotary embedding still needs a dummy key.
+                dummy_k = torch.zeros_like(q[:, : self.kv_size])
+                q, _ = self.rotary_emb(positions, q, dummy_k)
 
         q = q.unflatten(-1, (self.num_heads, self.head_dim))
         attn_output = self.attn(
@@ -595,7 +606,8 @@ class Gemma4Attention(nn.Module):
             attn_output = attn_output.flatten(-2, -1)
         # pass output_tensor only when given: LoRA-wrapped layers do not take it
         kwargs = {} if output_tensor is None else {"output_tensor": output_tensor}
-        output, _ = self.o_proj(attn_output, **kwargs)
+        with prof_op(STAGE_ATTENTION, "o_projection", layer_id=self.layer_id):
+            output, _ = self.o_proj(attn_output, **kwargs)
 
         return output
 
@@ -777,21 +789,31 @@ class Gemma4DecoderLayer(nn.Module):
         # with gemma_fused_add_rmsnorm, which computes:
         #   residual = h + residual (in-place)
         #   h = gemma_norm(residual)
-        hidden_states = self.attn_boundary.prepare(
-            hidden_states, forward_batch, capture=capture_output
+        with prof_stage(STAGE_ATTENTION, layer_id=self.layer_id):
+            hidden_states = self.attn_boundary.prepare(
+                hidden_states, forward_batch, capture=capture_output
+            )
+            hidden_states = self.self_attn(
+                positions=positions,
+                hidden_states=hidden_states,
+                forward_batch=forward_batch,
+            )
+            hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
+
+        # A mixed layer also executes router and expert work. Only its dense
+        # branch below belongs to dense_ffn.
+        ffn_scope = (
+            nullcontext()
+            if self.enable_moe_block
+            else prof_stage(STAGE_DENSE_FFN, layer_id=self.layer_id)
         )
-        hidden_states = self.self_attn(
-            positions=positions,
-            hidden_states=hidden_states,
-            forward_batch=forward_batch,
-        )
-        hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
-        hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
-        residual = residual_batch.written_residual(forward_batch)
-        hidden_states = self._next_stream(
-            hidden_states, residual, per_layer_input, forward_batch
-        )
-        return self.ffn_boundary.finish(hidden_states, forward_batch)
+        with ffn_scope:
+            hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
+            residual = residual_batch.written_residual(forward_batch)
+            hidden_states = self._next_stream(
+                hidden_states, residual, per_layer_input, forward_batch
+            )
+            return self.ffn_boundary.finish(hidden_states, forward_batch)
 
     def _next_stream(
         self,
@@ -810,9 +832,10 @@ class Gemma4DecoderLayer(nn.Module):
             moe_input = residual
 
             # Dense MLP branch
-            hidden_states_1 = self.ffn_boundary.sum_part(
-                self.mlp(hidden_states), forward_batch, SumGroup.TP
-            )
+            with prof_stage(STAGE_DENSE_FFN, layer_id=self.layer_id):
+                hidden_states_1 = self.ffn_boundary.sum_part(
+                    self.mlp(hidden_states), forward_batch, SumGroup.TP
+                )
 
             # MoE branch: router sees residual (= post_attn_out + old_residual)
             router_logits = self.router(moe_input)
@@ -864,16 +887,21 @@ class Gemma4DecoderLayer(nn.Module):
         ):
             # Fused: (post_ff_norm(h) + residual) * layer_scalar in one kernel
             norm = self.post_feedforward_layernorm
-            hidden_states = gemma_rmsnorm_residual_scalar(
-                hidden_states,
-                norm.weight.data,
-                residual,
-                self.layer_scalar,
-                norm.variance_epsilon,
-            )
+            with prof_op(STAGE_DENSE_FFN, "post_ffn_norm"):
+                hidden_states = gemma_rmsnorm_residual_scalar(
+                    hidden_states,
+                    norm.weight.data,
+                    residual,
+                    self.layer_scalar,
+                    norm.variance_epsilon,
+                )
         else:
-            hidden_states = self.post_feedforward_layernorm(hidden_states)
-            hidden_states = hidden_states + residual
+            norm_stage = (
+                STAGE_MOE_FINALIZE if self.enable_moe_block else STAGE_DENSE_FFN
+            )
+            with prof_op(norm_stage, "post_ffn_norm", layer_id=self.layer_id):
+                hidden_states = self.post_feedforward_layernorm(hidden_states)
+                hidden_states = hidden_states + residual
 
             if self.has_ple and per_layer_input is not None:
                 gate, _ = self.per_layer_input_gate(hidden_states)
@@ -1138,35 +1166,37 @@ class Gemma4TextModel(PreTrainedModel):
         x = self.layers[self.start_layer].input_layernorm(input_embeds)
         for idx in range(self.start_layer, self.end_layer):
             layer = self.layers[idx]
-            h = layer.self_attn(
-                positions=positions,
-                hidden_states=x,
-                forward_batch=forward_batch,
-                output_tensor=partial_out,
-            )
-            x = fusion.site(
-                h,
-                residual,
-                layer.post_attention_layernorm.weight,
-                layer.pre_feedforward_layernorm.weight,
-                None,
-            )
-            h = layer.mlp(x, output_tensor=partial_out)
-            if idx + 1 < self.end_layer:
+            with prof_stage(STAGE_ATTENTION, layer_id=idx):
+                h = layer.self_attn(
+                    positions=positions,
+                    hidden_states=x,
+                    forward_batch=forward_batch,
+                    output_tensor=partial_out,
+                )
                 x = fusion.site(
                     h,
                     residual,
-                    layer.post_feedforward_layernorm.weight,
-                    self.layers[idx + 1].input_layernorm.weight,
-                    layer.layer_scalar,
+                    layer.post_attention_layernorm.weight,
+                    layer.pre_feedforward_layernorm.weight,
+                    None,
                 )
-            else:
-                x = fusion.final(
-                    h,
-                    residual,
-                    layer.post_feedforward_layernorm.weight,
-                    layer.layer_scalar,
-                )
+            with prof_stage(STAGE_DENSE_FFN, layer_id=idx):
+                h = layer.mlp(x, output_tensor=partial_out)
+                if idx + 1 < self.end_layer:
+                    x = fusion.site(
+                        h,
+                        residual,
+                        layer.post_feedforward_layernorm.weight,
+                        self.layers[idx + 1].input_layernorm.weight,
+                        layer.layer_scalar,
+                    )
+                else:
+                    x = fusion.final(
+                        h,
+                        residual,
+                        layer.post_feedforward_layernorm.weight,
+                        layer.layer_scalar,
+                    )
         return self.norm(x)
 
     def get_input_embeddings(self) -> nn.Embedding:
