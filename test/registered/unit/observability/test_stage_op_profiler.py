@@ -2,8 +2,9 @@
 
 import json
 import unittest
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_LENGTH, FINISH_MATCHED_TOKEN
@@ -159,6 +160,81 @@ class TestStageOpProfiler(unittest.TestCase):
                 ("enter", "sglang.op"),
                 ("exit", "sglang.op"),
                 ("exit", "sglang.stage"),
+            ],
+        )
+
+    def test_gemma4_projection_scopes_and_graph_ownership(self):
+        from sglang.srt.models import gemma4_causal as gemma
+
+        # Exercise the model's forward methods without a checkpoint or a GPU.
+        inspector = _FakeGraphInspector()
+
+        def projection(x, **kwargs):
+            inspector.emit_node()
+            return x, None
+
+        x = MagicMock()
+        x.split.return_value = (x, x, x)
+        attention = MagicMock(layer_id=7, is_kv_shared_layer=False)
+        attention.qkv_proj = attention.o_proj = projection
+        attention.q_norm.scale_shift = 1  # use the unfused path
+        attention.rotary_emb.return_value = (x, x)
+        attention.attn.return_value = x
+        layer = MagicMock(layer_id=7, enable_moe_block=False)
+        layer.attn_boundary.prepare.return_value = x
+        layer.self_attn = lambda **kw: gemma.Gemma4Attention.forward(attention, **kw)
+        mlp = SimpleNamespace(
+            gate_up_proj=projection,
+            act_fn=lambda x: x,
+            down_proj=projection,
+            _enable_geglu_fp4_quant_fusion=False,
+        )
+        layer._next_stream = lambda *_: gemma.Gemma4MLP.forward(mlp, x)
+        layer.ffn_boundary.finish.side_effect = lambda h, batch: h
+
+        begin_profile_trace_session(record_shapes=True)
+        with (
+            patch(
+                "sglang.srt.observability.stage_op_profiler.record_profile_span",
+                return_value=nullcontext(),
+            ) as span,
+            patch.object(gemma.residual_batch, "written_residual"),
+            patch.object(gemma, "get_attn_backend") as attn_backend,
+            capture_graph_stage_map("gemma", inspector=inspector),
+        ):
+            attn_backend.return_value.fp8_query_dtype.return_value = None
+            result = gemma.Gemma4DecoderLayer.forward(layer, None, x, None, None)
+        self.assertIs(result, x)
+        # Span names are fixed; stage, op and layer travel as typed arguments.
+        spans = [
+            (call.args[0], call.args[1]["stage"], call.args[1].get("op"))
+            for call in span.call_args_list
+        ]
+        self.assertEqual(
+            {call.args[1]["layer_id"] for call in span.call_args_list}, {7}
+        )
+        self.assertEqual(
+            spans,
+            [
+                ("sglang.stage", "attention", None),
+                ("sglang.op", "attention", "qkv_projection"),
+                ("sglang.op", "attention", "qkv_norm"),
+                ("sglang.op", "attention", "rope"),
+                ("sglang.op", "attention", "o_projection"),
+                ("sglang.stage", "dense_ffn", None),
+                ("sglang.op", "dense_ffn", "gate_up_proj"),
+                ("sglang.op", "dense_ffn", "act_fn"),
+                ("sglang.op", "dense_ffn", "down_proj"),
+            ],
+        )
+        nodes = get_captured_graph_maps()["gemma"]
+        self.assertEqual(
+            [(n["stage"], n["op"], n["layer"]) for n in nodes],
+            [
+                ("attention", "qkv_projection", 7),
+                ("attention", "o_projection", 7),
+                ("dense_ffn", "gate_up_proj", 7),
+                ("dense_ffn", "down_proj", 7),
             ],
         )
 

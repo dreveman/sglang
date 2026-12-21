@@ -60,6 +60,11 @@ from sglang.srt.model_loader.weight_utils import (
     maybe_remap_kv_scale_name,
 )
 from sglang.srt.models.utils import configure_eagle3_capture
+from sglang.srt.observability.stage_op_profiler import (
+    STAGE_DENSE_FFN,
+    prof_op,
+    prof_stage,
+)
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import cpu_has_amx_support, is_cpu
 
@@ -115,14 +120,17 @@ class Gemma3MLP(nn.Module):
         self, x: torch.Tensor, output_tensor: Optional[torch.Tensor] = None
     ) -> torch.Tensor:
         """``output_tensor``: optional caller-owned storage for down_proj's result."""
-        gate_up, _ = self.gate_up_proj(x)
-        if can_run_geglu_fp4_quant_fusion(self, gate_up):
-            x = gelu_tanh_and_mul_fp4_quant(self, gate_up)
-        else:
-            x = self.act_fn(gate_up)
+        with prof_op(STAGE_DENSE_FFN, "gate_up_proj"):
+            gate_up, _ = self.gate_up_proj(x)
+        with prof_op(STAGE_DENSE_FFN, "act_fn"):
+            if can_run_geglu_fp4_quant_fusion(self, gate_up):
+                x = gelu_tanh_and_mul_fp4_quant(self, gate_up)
+            else:
+                x = self.act_fn(gate_up)
         # pass output_tensor only when given: LoRA-wrapped layers do not take it
         kwargs = {} if output_tensor is None else {"output_tensor": output_tensor}
-        x, _ = self.down_proj(x, **kwargs)
+        with prof_op(STAGE_DENSE_FFN, "down_proj"):
+            x, _ = self.down_proj(x, **kwargs)
         return x
 
 
@@ -393,11 +401,12 @@ class Gemma3DecoderLayer(nn.Module):
             **kwargs,
         )
         hidden_states = self.post_attention_layernorm(hidden_states)
-        hidden_states, residual = self.pre_feedforward_layernorm(
-            hidden_states, residual
-        )
-        hidden_states = self.mlp(hidden_states)
-        hidden_states = self.post_feedforward_layernorm(hidden_states)
+        with prof_stage(STAGE_DENSE_FFN, layer_id=self.layer_id):
+            hidden_states, residual = self.pre_feedforward_layernorm(
+                hidden_states, residual
+            )
+            hidden_states = self.mlp(hidden_states)
+            hidden_states = self.post_feedforward_layernorm(hidden_states)
 
         outputs = (hidden_states, residual)
 
