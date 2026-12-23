@@ -62,6 +62,12 @@ from sglang.srt.model_loader.weight_utils import (
     default_weight_loader,
     maybe_remap_kv_scale_name,
 )
+from sglang.srt.observability.stage_op_profiler import (
+    STAGE_ATTENTION,
+    STAGE_DENSE_FFN,
+    prof_op,
+    prof_stage,
+)
 from sglang.srt.runtime_context import get_parallel, should_skip_vision_tower
 from sglang.srt.utils import is_cpu, is_cuda
 
@@ -153,9 +159,12 @@ class MuseGlimmerMLP(nn.Module):
         self.act_fn = SiluAndMul()
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        gate_up, _ = self.gate_up_proj(x)
-        x = self.act_fn(gate_up)
-        x, _ = self.down_proj(x)
+        with prof_op(STAGE_DENSE_FFN, "gate_up_proj"):
+            gate_up, _ = self.gate_up_proj(x)
+        with prof_op(STAGE_DENSE_FFN, "act_fn"):
+            x = self.act_fn(gate_up)
+        with prof_op(STAGE_DENSE_FFN, "down_proj"):
+            x, _ = self.down_proj(x)
         return x
 
 
@@ -293,36 +302,41 @@ class MuseGlimmerAttention(nn.Module):
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
     ) -> torch.Tensor:
-        if self.unfused_qkv:
-            q, _ = self.q_proj(hidden_states)
-            k, _ = self.k_proj(hidden_states)
-            v, _ = self.v_proj(hidden_states)
-        else:
-            qkv, _ = self.qkv_proj(hidden_states)
-            q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
+        with prof_op(STAGE_ATTENTION, "qkv_projection", layer_id=self.layer_id):
+            if self.unfused_qkv:
+                q, _ = self.q_proj(hidden_states)
+                k, _ = self.k_proj(hidden_states)
+                v, _ = self.v_proj(hidden_states)
+            else:
+                qkv, _ = self.qkv_proj(hidden_states)
+                q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
 
         if self.qk_norm is not None:
-            q, k = apply_qk_norm(
-                q,
-                k,
-                q_norm=self.qk_norm,
-                k_norm=self.qk_norm,
-                head_dim=self.head_dim,
-            )
+            with prof_op(STAGE_ATTENTION, "qk_norm", layer_id=self.layer_id):
+                q, k = apply_qk_norm(
+                    q,
+                    k,
+                    q_norm=self.qk_norm,
+                    k_norm=self.qk_norm,
+                    head_dim=self.head_dim,
+                )
 
         if self.rotary_emb is not None:
-            q, k = self.rotary_emb(positions, q, k)
+            with prof_op(STAGE_ATTENTION, "rope", layer_id=self.layer_id):
+                q, k = self.rotary_emb(positions, q, k)
 
         attn_out = self.attn(q, k, v, forward_batch)
 
         if self.use_output_gate:
-            gate, _ = self.output_gate_proj(hidden_states)
-            if _is_cuda or _is_cpu:
-                attn_out = fused_sigmoid_mul(attn_out, gate, inplace=True)
-            else:
-                attn_out = torch.sigmoid(gate) * attn_out
+            with prof_op(STAGE_ATTENTION, "output_gate", layer_id=self.layer_id):
+                gate, _ = self.output_gate_proj(hidden_states)
+                if _is_cuda or _is_cpu:
+                    attn_out = fused_sigmoid_mul(attn_out, gate, inplace=True)
+                else:
+                    attn_out = torch.sigmoid(gate) * attn_out
 
-        out, _ = self.o_proj(attn_out)
+        with prof_op(STAGE_ATTENTION, "o_projection", layer_id=self.layer_id):
+            out, _ = self.o_proj(attn_out)
         return out
 
 
@@ -357,15 +371,22 @@ class MuseGlimmerDecoderLayer(nn.Module):
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
     ) -> torch.Tensor:
-        residual = hidden_states
-        hidden_states = self.input_layernorm(hidden_states)
-        hidden_states = self.self_attn(positions, hidden_states, forward_batch)
-        hidden_states = residual + self.post_attn_norm(hidden_states)
+        layer_id = self.self_attn.layer_id
+        with prof_stage(STAGE_ATTENTION, layer_id=layer_id):
+            residual = hidden_states
+            with prof_op(STAGE_ATTENTION, "attn_prepare"):
+                hidden_states = self.input_layernorm(hidden_states)
+            hidden_states = self.self_attn(positions, hidden_states, forward_batch)
+            with prof_op(STAGE_ATTENTION, "attn_finish"):
+                hidden_states = residual + self.post_attn_norm(hidden_states)
 
-        residual = hidden_states
-        hidden_states = self.post_attention_layernorm(hidden_states)
-        hidden_states = self.mlp(hidden_states)
-        hidden_states = residual + self.post_ffn_norm(hidden_states)
+        with prof_stage(STAGE_DENSE_FFN, layer_id=layer_id):
+            residual = hidden_states
+            with prof_op(STAGE_DENSE_FFN, "pre_ffn_norm"):
+                hidden_states = self.post_attention_layernorm(hidden_states)
+            hidden_states = self.mlp(hidden_states)
+            with prof_op(STAGE_DENSE_FFN, "post_ffn_norm"):
+                hidden_states = residual + self.post_ffn_norm(hidden_states)
         return hidden_states
 
 

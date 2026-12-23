@@ -6,6 +6,8 @@ from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import torch
+
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_LENGTH, FINISH_MATCHED_TOKEN
 from sglang.srt.observability.stage_op_profiler import (
@@ -237,6 +239,106 @@ class TestStageOpProfiler(unittest.TestCase):
                 ("dense_ffn", "down_proj", 7),
             ],
         )
+
+    def test_muse_glimmer_layer_scopes_and_graph_ownership(self):
+        from sglang.srt.models import muse_glimmer as muse
+
+        # Every fourth layer attends globally and skips the rotary embedding.
+        for layer_id, use_rope in ((7, False), (8, True)):
+            with self.subTest(layer_id=layer_id, use_rope=use_rope):
+                clear_captured_graph_maps()
+                end_profile_trace_session()
+                inspector = _FakeGraphInspector()
+                labels = []
+
+                @contextmanager
+                def record(label):
+                    labels.append(label)
+                    yield
+
+                def kernel(x, *args, **kwargs):
+                    inspector.emit_node()
+                    return x
+
+                def projection(x):
+                    return kernel(x), None
+
+                def qk_norm(q, k, **kwargs):
+                    return kernel(q), k
+
+                # Exercise the model's forward methods without a checkpoint or a GPU.
+                x = torch.ones(2, 4)
+                attention = SimpleNamespace(
+                    layer_id=layer_id,
+                    unfused_qkv=False,
+                    qkv_proj=lambda h: (kernel(torch.cat([h, h, h], dim=-1)), None),
+                    q_size=4,
+                    kv_size=4,
+                    head_dim=4,
+                    qk_norm=object(),
+                    rotary_emb=(
+                        (lambda positions, q, k: (kernel(q), k)) if use_rope else None
+                    ),
+                    attn=lambda q, k, v, forward_batch: q,
+                    use_output_gate=True,
+                    output_gate_proj=projection,
+                    o_proj=projection,
+                )
+                mlp = SimpleNamespace(
+                    gate_up_proj=projection, act_fn=kernel, down_proj=projection
+                )
+                self_attn = MagicMock(layer_id=layer_id)
+                self_attn.side_effect = lambda *args: muse.MuseGlimmerAttention.forward(
+                    attention, *args
+                )
+                layer = SimpleNamespace(
+                    self_attn=self_attn,
+                    mlp=lambda h: muse.MuseGlimmerMLP.forward(mlp, h),
+                    input_layernorm=kernel,
+                    post_attn_norm=kernel,
+                    post_attention_layernorm=kernel,
+                    post_ffn_norm=kernel,
+                )
+
+                set_record_function_override(record)
+                begin_profile_trace_session()
+                with (
+                    patch.object(muse, "apply_qk_norm", qk_norm),
+                    patch.object(muse, "_is_cuda", True),
+                    patch.object(muse, "fused_sigmoid_mul", kernel, create=True),
+                    capture_graph_stage_map("muse", inspector=inspector),
+                ):
+                    result = muse.MuseGlimmerDecoderLayer.forward(layer, None, x, None)
+
+                # Two residual additions over identity sublayers.
+                self.assertTrue(torch.equal(result, 4 * x))
+                attention_ops = [
+                    "attn_prepare",
+                    "qkv_projection",
+                    "qk_norm",
+                    *(["rope"] if use_rope else []),
+                    "output_gate",  # projection
+                    "output_gate",  # fused sigmoid multiply
+                    "o_projection",
+                    "attn_finish",
+                ]
+                ffn_ops = [
+                    "pre_ffn_norm",
+                    "gate_up_proj",
+                    "act_fn",
+                    "down_proj",
+                    "post_ffn_norm",
+                ]
+                # Consecutive kernels in one op, such as the output gate, share a span.
+                op_spans = len(set(attention_ops)) + len(ffn_ops)
+                self.assertEqual(labels.count("sglang.stage"), 2)
+                self.assertEqual(labels.count("sglang.op"), op_spans)
+                nodes = get_captured_graph_maps()["muse"]
+                self.assertEqual(
+                    [(n.get("stage"), n.get("op"), n.get("layer")) for n in nodes],
+                    [("attention", op, layer_id) for op in attention_ops]
+                    + [("dense_ffn", op, layer_id) for op in ffn_ops],
+                )
 
     def test_graph_capture_maps_nested_scopes_and_non_gpu_nodes(self):
         inspector = _FakeGraphInspector()
